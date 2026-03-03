@@ -1,0 +1,69 @@
+github:
+  token: ${GITHUB_TOKEN}  # Personal Access Token or GitHub App
+  organizations:
+    - neoza-labs
+    # Add more organizations as needed
+    # - edgeandnode
+  rate_limit:
+    requests_per_hour: 4000  # GitHub API limit: 5000/hour (leave buffer)
+
+indexing:
+  enabled_sources:
+    - repositories
+    - issues
+    - pull_requests
+    # - discussions  # Requires GraphQL implementation
+    # - wikis        # Requires git clone implementation
+
+  repositories:
+    include_patterns:
+      - "apexops-*"
+      - "*-service"
+      - "*-runtime"
+      - "llm-*"
+      - "embedding-*"
+      - "twin-*"
+    exclude_patterns:
+      - "*-archive"
+      - "test-*"
+      - "deprecated-*"
+    file_patterns:
+      - "**/*.md"
+      - "**/*.rs"
+      - "**/*.py"
+      - "**/*.yaml"
+      - "**/*.yml"
+      - "**/Dockerfile"
+      - "**/*.toml"
+    max_file_size_kb: 500
+
+  issues:
+    include_states:
+      - open
+      - closed
+    closed_since_days: 90  # Only index closed issues from last 90 days
+    min_comments: 0
+
+  pull_requests:
+    include_states:
+      - open
+      - merged
+    merged_since_days: 180  # Index merged PRs from last 6 months
+
+embedding:
+  service_url: "http://embedding-service:8084"
+  collection: "github"
+  batch_size: 50
+  retry_attempts: 3
+
+database:
+  url: ${DATABASE_URL}
+
+scheduler:
+  full_sync_cron: "0 2 * * *"          # 2 AM daily
+  incremental_sync_cron: "0 */2 * * *" # Every 2 hours
+
+webhooks:
+  enabled: true
+  port: 8085
+  secret: ${GITHUB_WEBHOOK_SECRET}
