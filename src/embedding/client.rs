@@ -6,13 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
-#[derive(Debug, Serialize)]
-struct EmbedRequest {
-    text: String,
-    collection: String,
-    metadata: DocumentMetadata,
-}
-
+/// Request body for `POST {service_url}/embed/batch`.
+/// Matches embedding-service's contract: `{ documents: [{ text, metadata }], collection }`.
 #[derive(Debug, Serialize)]
 struct BatchEmbedRequest {
     documents: Vec<EmbedDocument>,
@@ -22,14 +17,18 @@ struct BatchEmbedRequest {
 #[derive(Debug, Serialize)]
 struct EmbedDocument {
     text: String,
+    // Arbitrary JSON metadata; embedding-service accepts any object shape.
     metadata: DocumentMetadata,
 }
 
+/// Response from `/embed/batch`: `{ success: bool, message: string|null, documents: int }`.
 #[derive(Debug, Deserialize)]
-struct EmbedResponse {
+struct BatchEmbedResponse {
     success: bool,
     #[serde(default)]
     message: Option<String>,
+    #[serde(default)]
+    documents: u64,
 }
 
 #[derive(Clone)]
@@ -46,48 +45,6 @@ impl EmbeddingClient {
             .context("Failed to build HTTP client")?;
 
         Ok(Self { client, config })
-    }
-
-    pub async fn embed_document(
-        &self,
-        text: &str,
-        collection: &str,
-        metadata: DocumentMetadata,
-    ) -> Result<()> {
-        let request = EmbedRequest {
-            text: text.to_string(),
-            collection: collection.to_string(),
-            metadata,
-        };
-
-        let url = format!("{}/embed", self.config.service_url);
-
-        for attempt in 1..=self.config.retry_attempts {
-            match self.client.post(&url).json(&request).send().await {
-                Ok(response) => {
-                    if response.status().is_success() {
-                        debug!("Successfully embedded document");
-                        return Ok(());
-                    } else {
-                        let status = response.status();
-                        let body = response.text().await.unwrap_or_default();
-                        warn!(
-                            "Embedding service returned error {}: {}",
-                            status, body
-                        );
-                    }
-                }
-                Err(e) => {
-                    warn!("Embedding request failed (attempt {}): {}", attempt, e);
-                }
-            }
-
-            if attempt < self.config.retry_attempts {
-                tokio::time::sleep(Duration::from_secs(2u64.pow(attempt - 1))).await;
-            }
-        }
-
-        anyhow::bail!("Failed to embed document after {} attempts", self.config.retry_attempts)
     }
 
     pub async fn batch_embed(&self, documents: Vec<Document>, collection: &str) -> Result<()> {
@@ -117,11 +74,28 @@ impl EmbeddingClient {
             for attempt in 1..=self.config.retry_attempts {
                 match self.client.post(&url).json(&request).send().await {
                     Ok(response) => {
-                        if response.status().is_success() {
-                            debug!("Successfully embedded batch of {} documents", chunk.len());
-                            break;
+                        let status = response.status();
+                        if status.is_success() {
+                            match response.json::<BatchEmbedResponse>().await {
+                                Ok(body) if body.success => {
+                                    debug!(
+                                        "Embedded batch of {} documents ({} accepted)",
+                                        chunk.len(),
+                                        body.documents
+                                    );
+                                    break;
+                                }
+                                Ok(body) => {
+                                    warn!(
+                                        "Embedding service reported failure: {}",
+                                        body.message.unwrap_or_else(|| "no message".to_string())
+                                    );
+                                }
+                                Err(e) => {
+                                    warn!("Failed to parse batch embedding response: {}", e);
+                                }
+                            }
                         } else {
-                            let status = response.status();
                             let body = response.text().await.unwrap_or_default();
                             warn!(
                                 "Batch embedding service returned error {}: {}",

@@ -2,6 +2,7 @@ use crate::config::WebhookConfig;
 use crate::scheduler::IndexingScheduler;
 use anyhow::{Context, Result};
 use axum::{
+    body::Bytes,
     extract::{Json, State},
     http::StatusCode,
     response::IntoResponse,
@@ -99,45 +100,62 @@ async fn health_check() -> impl IntoResponse {
 async fn handle_webhook(
     State(state): State<WebhookState>,
     headers: axum::http::HeaderMap,
-    Json(payload): Json<WebhookPayload>,
+    body: Bytes,
 ) -> impl IntoResponse {
-    // Verify signature
-    if let Some(signature) = headers.get("x-hub-signature-256") {
-        let signature_str = match signature.to_str() {
-            Ok(s) => s,
-            Err(e) => {
-                warn!("Invalid signature header: {}", e);
+    // Verify signature against the RAW request body bytes, exactly as GitHub signs them.
+    match headers.get("x-hub-signature-256") {
+        Some(signature) => {
+            let signature_str = match signature.to_str() {
+                Ok(s) => s,
+                Err(e) => {
+                    warn!("Invalid signature header: {}", e);
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(WebhookResponse {
+                            success: false,
+                            message: "Invalid signature header".to_string(),
+                        }),
+                    );
+                }
+            };
+
+            if !verify_signature(&state.secret, signature_str, &body) {
+                warn!("Invalid webhook signature");
                 return (
-                    StatusCode::BAD_REQUEST,
+                    StatusCode::UNAUTHORIZED,
                     Json(WebhookResponse {
                         success: false,
-                        message: "Invalid signature header".to_string(),
+                        message: "Invalid signature".to_string(),
                     }),
                 );
             }
-        };
-
-        // Verify HMAC (simplified - in production, verify against raw body)
-        if !verify_signature(&state.secret, signature_str, &payload) {
-            warn!("Invalid webhook signature");
+        }
+        None => {
+            warn!("Missing signature header");
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(WebhookResponse {
                     success: false,
-                    message: "Invalid signature".to_string(),
+                    message: "Missing signature".to_string(),
                 }),
             );
         }
-    } else {
-        warn!("Missing signature header");
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(WebhookResponse {
-                success: false,
-                message: "Missing signature".to_string(),
-            }),
-        );
     }
+
+    // Parse the payload only after the signature has been verified.
+    let payload: WebhookPayload = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(e) => {
+            warn!("Failed to parse webhook payload: {}", e);
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(WebhookResponse {
+                    success: false,
+                    message: "Invalid payload".to_string(),
+                }),
+            );
+        }
+    };
 
     // Get event type
     let event_type = headers
@@ -204,13 +222,20 @@ async fn handle_webhook(
     }
 }
 
-fn verify_signature(secret: &str, signature: &str, payload: &WebhookPayload) -> bool {
-    // Remove "sha256=" prefix if present
+/// Verify GitHub's `x-hub-signature-256` header against the raw request body.
+/// GitHub computes `HMAC-SHA256(secret, raw_body)` and sends it hex-encoded, prefixed
+/// with `sha256=`. We use HMAC's built-in `verify_slice`, which is a constant-time
+/// comparison, to avoid timing side channels.
+fn verify_signature(secret: &str, signature: &str, body: &[u8]) -> bool {
     let signature = signature.strip_prefix("sha256=").unwrap_or(signature);
 
-    // In production, this should verify against the raw request body
-    // For now, we'll do a simplified version
-    let payload_json = serde_json::to_string(payload).unwrap_or_default();
+    let expected = match hex::decode(signature) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            warn!("Signature is not valid hex");
+            return false;
+        }
+    };
 
     let mut mac = match HmacSha256::new_from_slice(secret.as_bytes()) {
         Ok(m) => m,
@@ -220,9 +245,40 @@ fn verify_signature(secret: &str, signature: &str, payload: &WebhookPayload) -> 
         }
     };
 
-    mac.update(payload_json.as_bytes());
+    mac.update(body);
+    mac.verify_slice(&expected).is_ok()
+}
 
-    let expected = hex::encode(mac.finalize().into_bytes());
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    signature == expected
+    #[test]
+    fn verifies_known_signature() {
+        // Canonical GitHub example vector.
+        let secret = "It's a Secret to Everybody";
+        let body = b"Hello, World!";
+        let signature =
+            "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17";
+
+        assert!(verify_signature(secret, signature, body));
+        // Works with or without the `sha256=` prefix.
+        assert!(verify_signature(
+            secret,
+            "757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17",
+            body
+        ));
+    }
+
+    #[test]
+    fn rejects_wrong_secret_body_or_garbage() {
+        let secret = "It's a Secret to Everybody";
+        let body = b"Hello, World!";
+        let signature =
+            "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17";
+
+        assert!(!verify_signature("wrong-secret", signature, body));
+        assert!(!verify_signature(secret, signature, b"tampered body"));
+        assert!(!verify_signature(secret, "sha256=notvalidhex", body));
+    }
 }

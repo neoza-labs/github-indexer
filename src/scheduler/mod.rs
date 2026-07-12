@@ -1,7 +1,7 @@
 use crate::config::Config;
 use crate::embedding::EmbeddingClient;
 use crate::github::GitHubClient;
-use crate::indexer::{DiscussionsIndexer, IssuesIndexer, PullRequestsIndexer, RepositoryIndexer, WikiIndexer};
+use crate::indexer::{self, IssuesIndexer, PullRequestsIndexer, RepositoryIndexer};
 use crate::sync::SyncTracker;
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -130,9 +130,7 @@ impl IndexingScheduler {
 
         // Index discussions
         if self.is_source_enabled("discussions") {
-            let discussions_indexer = DiscussionsIndexer::new((*self.github_client).clone());
-
-            match discussions_indexer.index_discussions(owner, repo).await {
+            match indexer::index_discussions(&self.github_client, owner, repo).await {
                 Ok(docs) => {
                     info!("Indexed {} discussions", docs.len());
                     all_documents.extend(docs);
@@ -145,9 +143,7 @@ impl IndexingScheduler {
 
         // Index wiki
         if self.is_source_enabled("wikis") {
-            let wiki_indexer = WikiIndexer::new((*self.github_client).clone());
-
-            match wiki_indexer.index_wiki(owner, repo).await {
+            match indexer::index_wiki(&self.github_client, owner, repo).await {
                 Ok(docs) => {
                     info!("Indexed {} wiki pages", docs.len());
                     all_documents.extend(docs);

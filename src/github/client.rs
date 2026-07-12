@@ -3,8 +3,27 @@ use anyhow::{Context, Result};
 use governor::{Quota, RateLimiter as GovernorRateLimiter, clock::DefaultClock, state::direct::NotKeyed};
 use nonzero_ext::nonzero;
 use octocrab::{Octocrab, Page};
+use serde::Deserialize;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
+
+/// Minimal shape of the GitHub Git Trees API response
+/// (`GET /repos/{owner}/{repo}/git/trees/{sha}?recursive=1`).
+#[derive(Debug, Deserialize)]
+struct GitTree {
+    tree: Vec<GitTreeEntry>,
+    #[serde(default)]
+    truncated: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitTreeEntry {
+    path: String,
+    #[serde(rename = "type")]
+    entry_type: String,
+    #[serde(default)]
+    size: Option<u64>,
+}
 
 #[derive(Clone)]
 pub struct GitHubClient {
@@ -85,8 +104,72 @@ impl GitHubClient {
         debug!("Getting repository content: {}/{} - {}", owner, repo, path);
         self.wait_for_rate_limit().await;
 
-        // For now, return empty vec - we'll use get_file_content directly instead
-        Ok(Vec::new())
+        match self
+            .octocrab
+            .repos(owner, repo)
+            .get_content()
+            .path(path)
+            .send()
+            .await
+        {
+            Ok(contents) => {
+                let items = contents
+                    .items
+                    .into_iter()
+                    .map(|c| Content {
+                        name: c.name,
+                        path: c.path,
+                        sha: c.sha,
+                        size: c.size.max(0) as u64,
+                        content: c.content,
+                        encoding: c.encoding,
+                        r#type: c.r#type,
+                    })
+                    .collect();
+                Ok(items)
+            }
+            Err(e) => {
+                debug!("No content at {}/{} - {}: {}", owner, repo, path, e);
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    /// List every blob (file) in the default branch tree via the Git Trees API.
+    /// Returns `(path, size_in_bytes)` pairs. Uses `recursive=1` for a single-call walk;
+    /// GitHub truncates very large trees, which we log rather than fail on.
+    pub async fn list_tree_files(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+    ) -> Result<Vec<(String, u64)>> {
+        info!("Listing tree files for {}/{} (branch: {})", owner, repo, branch);
+        self.wait_for_rate_limit().await;
+
+        let route = format!("/repos/{}/{}/git/trees/{}?recursive=1", owner, repo, branch);
+        let tree: GitTree = self
+            .octocrab
+            .get(&route, None::<&()>)
+            .await
+            .context(format!("Failed to list tree for {}/{}", owner, repo))?;
+
+        if tree.truncated {
+            warn!(
+                "Git tree for {}/{} was truncated by GitHub; some files may be omitted",
+                owner, repo
+            );
+        }
+
+        let files: Vec<(String, u64)> = tree
+            .tree
+            .into_iter()
+            .filter(|e| e.entry_type == "blob")
+            .map(|e| (e.path, e.size.unwrap_or(0)))
+            .collect();
+
+        info!("Found {} files in tree for {}/{}", files.len(), owner, repo);
+        Ok(files)
     }
 
     pub async fn list_issues(&self, owner: &str, repo: &str, state: &str) -> Result<Vec<Issue>> {
@@ -243,7 +326,6 @@ impl GitHubClient {
     ) -> Result<Option<String>> {
         self.wait_for_rate_limit().await;
 
-        // Try to get the file content via octocrab
         match self
             .octocrab
             .repos(owner, repo)
@@ -252,13 +334,26 @@ impl GitHubClient {
             .send()
             .await
         {
-            Ok(_items) => {
-                // For now, we'll use a simpler approach - just fetch raw content via HTTP
-                // This is a limitation of the current octocrab API
-                debug!("File exists but content extraction not fully implemented for {}", path);
+            Ok(contents) => {
+                // A file path returns a single item; a directory returns many (skip those).
+                match contents.items.into_iter().next() {
+                    Some(item) if item.r#type == "file" => {
+                        // `decoded_content` base64-decodes the blob returned by the contents API.
+                        match item.decoded_content() {
+                            Some(text) => Ok(Some(text)),
+                            None => {
+                                debug!("No decodable content for {}/{} - {}", owner, repo, path);
+                                Ok(None)
+                            }
+                        }
+                    }
+                    _ => Ok(None),
+                }
+            }
+            Err(e) => {
+                debug!("File not found {}/{} - {}: {}", owner, repo, path, e);
                 Ok(None)
             }
-            Err(_) => Ok(None),
         }
     }
 }
