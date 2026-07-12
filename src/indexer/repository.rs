@@ -3,10 +3,15 @@ use crate::github::GitHubClient;
 use crate::models::{Document, DocumentMetadata, Repository};
 use anyhow::Result;
 use chrono::Utc;
+use std::collections::HashSet;
 use tracing::{debug, info, warn};
 
 const MAX_CHUNK_SIZE: usize = 1000; // tokens approximation
 const CHARS_PER_TOKEN: usize = 4; // rough estimate
+
+/// Upper bound on the number of files fetched per repository, to keep a single
+/// repo's tree walk from exhausting the GitHub rate limit on very large repos.
+const MAX_FILES_PER_REPO: usize = 2000;
 
 pub struct RepositoryIndexer {
     client: GitHubClient,
@@ -31,28 +36,88 @@ impl RepositoryIndexer {
         let owner = parts[0];
         let repo_name = parts[1];
 
-        // Index README
+        // Tracks paths already indexed so the tree walk doesn't re-fetch the README.
+        let mut seen: HashSet<String> = HashSet::new();
+
+        // Index README with a friendly explicit title.
         if let Some(readme) = self.get_readme(owner, repo_name).await? {
+            if let Some(path) = &readme.metadata.path {
+                seen.insert(path.clone());
+            }
             documents.push(readme);
         }
 
-        // Index CONTRIBUTING.md
-        if let Some(contributing) = self.get_file(owner, repo_name, "CONTRIBUTING.md").await? {
-            documents.push(contributing);
-        }
-
-        // Index docs directory
-        let docs = self.index_directory(owner, repo_name, "docs", repo).await?;
-        documents.extend(docs);
-
-        // Index code files based on patterns
-        let code_docs = self.index_code_files(owner, repo_name, repo).await?;
-        documents.extend(code_docs);
+        // Walk the default branch tree and index every file matching the configured
+        // `file_patterns` (honoring size limits and exclusions).
+        let tree_docs = self.index_tree_files(owner, repo_name, repo, &mut seen).await?;
+        documents.extend(tree_docs);
 
         info!(
             "Indexed {} documents from repository {}",
             documents.len(),
             repo.full_name
+        );
+        Ok(documents)
+    }
+
+    /// Recursively walk the default branch tree and index files whose path matches one
+    /// of the configured `file_patterns`. Replaces the previous hardcoded path list so
+    /// the actual globbed files (READMEs, code, docs, Dockerfiles, ...) get indexed.
+    async fn index_tree_files(
+        &self,
+        owner: &str,
+        repo_name: &str,
+        repo: &Repository,
+        seen: &mut HashSet<String>,
+    ) -> Result<Vec<Document>> {
+        let mut documents = Vec::new();
+
+        let files = match self
+            .client
+            .list_tree_files(owner, repo_name, &repo.default_branch)
+            .await
+        {
+            Ok(f) => f,
+            Err(e) => {
+                warn!("Could not list tree for {}/{}: {}", owner, repo_name, e);
+                return Ok(documents);
+            }
+        };
+
+        let total = files.len();
+        let mut matched = 0usize;
+        let mut indexed = 0usize;
+
+        for (path, size) in files {
+            if seen.contains(&path) {
+                continue;
+            }
+            if !self.matches_file_patterns(&path) {
+                continue;
+            }
+            if !self.should_index_file(&path, size) {
+                continue;
+            }
+            matched += 1;
+
+            if indexed >= MAX_FILES_PER_REPO {
+                warn!(
+                    "Reached file cap ({}) for {}/{}; remaining matching files skipped",
+                    MAX_FILES_PER_REPO, owner, repo_name
+                );
+                break;
+            }
+
+            if let Some(doc) = self.get_file(owner, repo_name, &path).await? {
+                seen.insert(path);
+                documents.extend(self.chunk_document(&doc));
+                indexed += 1;
+            }
+        }
+
+        info!(
+            "Tree walk for {}/{}: {} tree entries, {} matched patterns, {} indexed",
+            owner, repo_name, total, matched, indexed
         );
         Ok(documents)
     }
@@ -111,83 +176,38 @@ impl RepositoryIndexer {
         }
     }
 
-    fn index_directory<'a>(
-        &'a self,
-        owner: &'a str,
-        repo_name: &'a str,
-        dir_path: &'a str,
-        repo: &'a Repository,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Document>>> + Send + 'a>> {
-        Box::pin(async move {
-        let mut documents = Vec::new();
-
-        let contents = match self.client.get_repository_content(owner, repo_name, dir_path).await {
-            Ok(c) => c,
-            Err(e) => {
-                debug!("Directory {} not found or error: {}", dir_path, e);
-                return Ok(documents);
-            }
-        };
-
-        for item in contents {
-            if item.r#type == "file" {
-                // Check if file matches patterns and size limits
-                if self.should_index_file(&item.path, item.size) {
-                    if let Some(doc) = self.get_file(owner, repo_name, &item.path).await? {
-                        // Chunk large files
-                        let chunks = self.chunk_document(&doc);
-                        documents.extend(chunks);
-                    }
-                }
-            } else if item.r#type == "dir" {
-                // Recursively index subdirectories
-                let subdocs = self.index_directory(owner, repo_name, &item.path, repo).await?;
-                documents.extend(subdocs);
-            }
-        }
-
-        Ok(documents)
-        })
+    /// Returns true if `path` matches any of the configured `file_patterns`.
+    /// If no patterns are configured, nothing is matched (README is still indexed
+    /// separately). Supports the glob forms actually used in config: `**/*.ext`,
+    /// `**/Name`, `*.ext`, and exact paths.
+    fn matches_file_patterns(&self, path: &str) -> bool {
+        self.config
+            .file_patterns
+            .iter()
+            .any(|pattern| Self::glob_matches(path, pattern))
     }
 
-    async fn index_code_files(&self, owner: &str, repo_name: &str, _repo: &Repository) -> Result<Vec<Document>> {
-        let mut documents = Vec::new();
+    fn glob_matches(path: &str, pattern: &str) -> bool {
+        // `**/` means "at any depth", so match against the tail of the path.
+        let tail = pattern.strip_prefix("**/").unwrap_or(pattern);
+        let basename = path.rsplit('/').next().unwrap_or(path);
 
-        // Index specific file patterns from config
-        for pattern in &self.config.file_patterns {
-            // For now, we'll index common documentation files in root and src/
-            // A full pattern matching implementation would require tree traversal
-            let paths = self.expand_pattern(pattern);
-
-            for path in paths {
-                if let Some(doc) = self.get_file(owner, repo_name, &path).await? {
-                    let chunks = self.chunk_document(&doc);
-                    documents.extend(chunks);
-                }
+        if let Some(ext) = tail.strip_prefix("*.") {
+            // e.g. `*.md` -> file ends with `.md`
+            path.ends_with(&format!(".{}", ext))
+        } else if tail.contains('*') {
+            // Generic single-`*` fallback: match on the prefix/suffix around it.
+            match tail.split_once('*') {
+                Some((pre, suf)) => basename.starts_with(pre) && basename.ends_with(suf),
+                None => false,
             }
+        } else if pattern.starts_with("**/") {
+            // e.g. `**/Dockerfile` -> match basename at any depth
+            basename == tail
+        } else {
+            // Exact path or exact basename.
+            path == pattern || basename == tail
         }
-
-        Ok(documents)
-    }
-
-    fn expand_pattern(&self, _pattern: &str) -> Vec<String> {
-        // Simplified pattern expansion - in production, use proper glob matching
-        let paths: Vec<String> = vec![
-            "README.md",
-            "CONTRIBUTING.md",
-            "CHANGELOG.md",
-            "LICENSE.md",
-            "docs/README.md",
-            "docs/getting-started.md",
-            "docs/architecture.md",
-            "Dockerfile",
-            "docker/Dockerfile",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect();
-
-        paths
     }
 
     fn should_index_file(&self, path: &str, size: u64) -> bool {
