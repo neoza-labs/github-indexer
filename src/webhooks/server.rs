@@ -12,15 +12,23 @@ use axum::{
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// How long a processed `X-GitHub-Delivery` ID is remembered for replay protection.
+const DELIVERY_CACHE_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Clone)]
 pub struct WebhookState {
     scheduler: Arc<IndexingScheduler>,
     secret: String,
+    /// Recently processed `X-GitHub-Delivery` IDs, mapped to when they were first
+    /// seen. Used to drop replays of a captured, correctly-signed payload.
+    seen_deliveries: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -71,6 +79,7 @@ impl WebhookServer {
         let state = WebhookState {
             scheduler: self.scheduler.clone(),
             secret: self.config.secret.clone(),
+            seen_deliveries: Arc::new(Mutex::new(HashMap::new())),
         };
 
         let app = Router::new()
@@ -137,6 +146,36 @@ async fn handle_webhook(
                 Json(WebhookResponse {
                     success: false,
                     message: "Missing signature".to_string(),
+                }),
+            );
+        }
+    }
+
+    // Replay protection: once the signature is verified, drop a delivery ID we've
+    // already handled within the TTL window. GitHub sends a unique X-GitHub-Delivery
+    // UUID per delivery, so a captured-and-replayed signed payload reuses it. There
+    // is no timestamp header to check freshness against, so this only covers replays
+    // within DELIVERY_CACHE_TTL — acceptable here since reindexing is idempotent.
+    if let Some(delivery_id) = headers
+        .get("x-github-delivery")
+        .and_then(|h| h.to_str().ok())
+    {
+        let mut seen = state
+            .seen_deliveries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        seen.retain(|_, first_seen| now.duration_since(*first_seen) < DELIVERY_CACHE_TTL);
+        if seen.insert(delivery_id.to_string(), now).is_some() {
+            warn!(
+                "Ignoring duplicate webhook delivery {} (possible replay)",
+                delivery_id
+            );
+            return (
+                StatusCode::OK,
+                Json(WebhookResponse {
+                    success: true,
+                    message: "Duplicate delivery ignored".to_string(),
                 }),
             );
         }
@@ -258,8 +297,7 @@ mod tests {
         // Canonical GitHub example vector.
         let secret = "It's a Secret to Everybody";
         let body = b"Hello, World!";
-        let signature =
-            "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17";
+        let signature = "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17";
 
         assert!(verify_signature(secret, signature, body));
         // Works with or without the `sha256=` prefix.
@@ -274,8 +312,7 @@ mod tests {
     fn rejects_wrong_secret_body_or_garbage() {
         let secret = "It's a Secret to Everybody";
         let body = b"Hello, World!";
-        let signature =
-            "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17";
+        let signature = "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17";
 
         assert!(!verify_signature("wrong-secret", signature, body));
         assert!(!verify_signature(secret, signature, b"tampered body"));

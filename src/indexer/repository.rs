@@ -49,7 +49,9 @@ impl RepositoryIndexer {
 
         // Walk the default branch tree and index every file matching the configured
         // `file_patterns` (honoring size limits and exclusions).
-        let tree_docs = self.index_tree_files(owner, repo_name, repo, &mut seen).await?;
+        let tree_docs = self
+            .index_tree_files(owner, repo_name, repo, &mut seen)
+            .await?;
         documents.extend(tree_docs);
 
         info!(
@@ -110,7 +112,7 @@ impl RepositoryIndexer {
 
             if let Some(doc) = self.get_file(owner, repo_name, &path).await? {
                 seen.insert(path);
-                documents.extend(self.chunk_document(&doc));
+                documents.extend(Self::chunk_document(&doc));
                 indexed += 1;
             }
         }
@@ -247,53 +249,58 @@ impl RepositoryIndexer {
         true
     }
 
-    fn chunk_document(&self, doc: &Document) -> Vec<Document> {
+    fn chunk_document(doc: &Document) -> Vec<Document> {
         let max_chars = MAX_CHUNK_SIZE * CHARS_PER_TOKEN;
 
         if doc.text.len() <= max_chars {
             return vec![doc.clone()];
         }
 
-        let mut chunks = Vec::new();
-        let lines: Vec<&str> = doc.text.lines().collect();
+        // Split into line-aligned chunks, each kept under `max_chars`.
+        let mut chunk_texts: Vec<String> = Vec::new();
         let mut current_chunk = String::new();
-        let mut chunk_num = 0;
 
-        for line in lines {
-            if current_chunk.len() + line.len() + 1 > max_chars {
-                // Save current chunk
-                if !current_chunk.is_empty() {
-                    let mut metadata = doc.metadata.clone();
-                    metadata.title = format!("{} (chunk {})", metadata.title, chunk_num + 1);
-
-                    chunks.push(Document {
-                        text: current_chunk.clone(),
-                        metadata,
-                    });
-
-                    chunk_num += 1;
-                    current_chunk.clear();
-                }
+        for line in doc.text.lines() {
+            // Flush the buffer before it would exceed the limit. Guard on non-empty
+            // so a single line longer than `max_chars` still forms its own chunk.
+            if !current_chunk.is_empty() && current_chunk.len() + line.len() + 1 > max_chars {
+                chunk_texts.push(std::mem::take(&mut current_chunk));
             }
-
             current_chunk.push_str(line);
             current_chunk.push('\n');
         }
-
-        // Add remaining content
         if !current_chunk.is_empty() {
-            let mut metadata = doc.metadata.clone();
-            if chunk_num > 0 {
-                metadata.title = format!("{} (chunk {})", metadata.title, chunk_num + 1);
-            }
-
-            chunks.push(Document {
-                text: current_chunk,
-                metadata,
-            });
+            chunk_texts.push(current_chunk);
         }
 
-        chunks
+        // A single chunk keeps the file's original source_id and title untouched.
+        if chunk_texts.len() <= 1 {
+            return chunk_texts
+                .into_iter()
+                .map(|text| Document {
+                    text,
+                    metadata: doc.metadata.clone(),
+                })
+                .collect();
+        }
+
+        // Multi-chunk files: give every chunk a DISTINCT source_id. Downstream,
+        // embedding-service derives its document_id (and thus the uuid5 Qdrant
+        // point IDs) from source_id, and the sync_tracker is keyed on
+        // (item_type, source_id). If chunks shared one source_id, later chunks
+        // would overwrite earlier ones in Qdrant and the tracker would only
+        // remember the last chunk's hash, forcing a re-embed every sync.
+        chunk_texts
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| {
+                let n = i + 1;
+                let mut metadata = doc.metadata.clone();
+                metadata.source_id = format!("{}#chunk-{}", metadata.source_id, n);
+                metadata.title = format!("{} (chunk {})", metadata.title, n);
+                Document { text, metadata }
+            })
+            .collect()
     }
 
     pub fn matches_patterns(&self, repo_name: &str) -> bool {
@@ -329,6 +336,72 @@ impl RepositoryIndexer {
             text.starts_with(&pattern[..pattern.len() - 1])
         } else {
             text == pattern
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_doc(text: String) -> Document {
+        Document {
+            metadata: DocumentMetadata {
+                source_type: "file".to_string(),
+                source_id: "owner/repo/BIG.md".to_string(),
+                repository: "owner/repo".to_string(),
+                title: "owner/repo - BIG.md".to_string(),
+                url: "https://github.com/owner/repo/blob/main/BIG.md".to_string(),
+                path: Some("BIG.md".to_string()),
+                labels: None,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            },
+            text,
+        }
+    }
+
+    #[test]
+    fn small_file_is_a_single_chunk_with_unchanged_source_id() {
+        let doc = make_doc("just a short file\n".to_string());
+        let chunks = RepositoryIndexer::chunk_document(&doc);
+
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].metadata.source_id, "owner/repo/BIG.md");
+    }
+
+    #[test]
+    fn multi_chunk_file_produces_distinct_source_ids() {
+        // Build text well over the 4000-char chunk limit across many lines so it
+        // splits into several chunks.
+        let line = "x".repeat(200);
+        let text = std::iter::repeat(line)
+            .take(60) // ~12k chars -> multiple chunks
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let doc = make_doc(text);
+        let chunks = RepositoryIndexer::chunk_document(&doc);
+
+        assert!(
+            chunks.len() > 1,
+            "expected the oversized file to split into multiple chunks"
+        );
+
+        // Every chunk's source_id must be unique and derived from the original,
+        // so downstream document_id / point IDs and the sync_tracker key don't collide.
+        let ids: Vec<&str> = chunks
+            .iter()
+            .map(|c| c.metadata.source_id.as_str())
+            .collect();
+        let unique: HashSet<&str> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), ids.len(), "chunk source_ids must be distinct");
+
+        for (i, chunk) in chunks.iter().enumerate() {
+            assert_eq!(
+                chunk.metadata.source_id,
+                format!("owner/repo/BIG.md#chunk-{}", i + 1)
+            );
         }
     }
 }
