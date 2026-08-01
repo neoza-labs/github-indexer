@@ -96,7 +96,7 @@ See the inline comments in `config.yaml` for detailed options.
 ./target/release/github-indexer incremental-sync
 
 # Index a specific repository
-./target/release/github-indexer index-repo neoza-labs/apexops-gateway
+./target/release/github-indexer index-repo neoza-labs/neoza-gateway
 
 # Start the webhook server
 ./target/release/github-indexer webhook-server
@@ -133,7 +133,7 @@ docker run -d \
 
 ## Kubernetes Deployment
 
-See `apexops-infra/k8s/github-indexer/` for Helm charts.
+See `neoza-infra/k8s/github-indexer/` for Helm charts.
 
 ```bash
 # Install with Helm
