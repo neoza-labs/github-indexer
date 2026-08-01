@@ -17,7 +17,7 @@ indexing:
 
   repositories:
     include_patterns:
-      - "apexops-*"
+      - "neoza-*"
       - "*-service"
       - "*-runtime"
       - "llm-*"

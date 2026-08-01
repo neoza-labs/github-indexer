@@ -92,7 +92,7 @@ Commands:
 
 ## Kubernetes Deployment
 
-Complete Helm chart in `/Users/muhammadperreira/MEGA/workspace/neoza-labs/apexops-infra/helm/github-indexer/`:
+Complete Helm chart in `/Users/muhammadperreira/MEGA/workspace/neoza-labs/neoza-infra/helm/github-indexer/`:
 
 ### Resources Created:
 - ✅ Deployment (webhook server)

@@ -28,13 +28,13 @@ This document explains in detail what content is indexed from GitHub and how it'
 **Example Indexed Content:**
 ```json
 {
-  "text": "# ApexOps Gateway\n\nThe gateway service provides...",
+  "text": "# Neoza Gateway\n\nThe gateway service provides...",
   "metadata": {
     "source_type": "file",
-    "source_id": "neoza-labs/apexops-gateway/README.md",
-    "repository": "neoza-labs/apexops-gateway",
-    "title": "neoza-labs/apexops-gateway - README.md",
-    "url": "https://github.com/neoza-labs/apexops-gateway/blob/main/README.md",
+    "source_id": "neoza-labs/neoza-gateway/README.md",
+    "repository": "neoza-labs/neoza-gateway",
+    "title": "neoza-labs/neoza-gateway - README.md",
+    "url": "https://github.com/neoza-labs/neoza-gateway/blob/main/README.md",
     "path": "README.md",
     "created_at": "2024-01-15T10:30:00Z",
     "updated_at": "2024-02-20T14:22:00Z"
@@ -187,7 +187,7 @@ Repository pattern matching supports wildcards:
 
 | Pattern | Matches |
 |---------|---------|
-| `apexops-*` | `apexops-gateway`, `apexops-infra` |
+| `neoza-*` | `neoza-gateway`, `neoza-infra` |
 | `*-service` | `embedding-service`, `llm-service` |
 | `twin-*` | `twin-runtime`, `twin-api` |
 | `*test*` | `test-repo`, `integration-tests` |
@@ -235,7 +235,7 @@ All documents are stored in the embedding service under the `github` collection 
   "embedding": [0.123, -0.456, ...],
   "metadata": {
     "source_type": "file",
-    "repository": "neoza-labs/apexops-gateway",
+    "repository": "neoza-labs/neoza-gateway",
     "title": "README.md",
     "url": "https://github.com/...",
     "labels": ["documentation"],
@@ -251,14 +251,14 @@ When the RAG system receives queries, it searches across all indexed content:
 **Query:** "How do I deploy the gateway?"
 
 **Retrieved Documents:**
-1. `apexops-gateway/README.md` - Deployment section
-2. `apexops-infra/docs/deployment.md` - Infrastructure guide
+1. `neoza-gateway/README.md` - Deployment section
+2. `neoza-infra/docs/deployment.md` - Infrastructure guide
 3. `Issue #123: Deployment fails on staging` - Troubleshooting
 
 **Query:** "What authentication methods are supported?"
 
 **Retrieved Documents:**
-1. `apexops-gateway/docs/authentication.md`
+1. `neoza-gateway/docs/authentication.md`
 2. `PR #456: Add OAuth support` - Description
 3. `Issue #789: JWT token expiration` - Discussion
 
